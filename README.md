@@ -1,94 +1,136 @@
-# NoSU - an Ubuntu system without sudo binaries
+# NoSU - an Ubuntu system without setuid binaries
 
-NoSU is a system that has been stripped of all `sudo` binaries and will try to
-confine as many applications as possible using `apparmor` and limit user actions
-with `polkit` rules. The system uses `run0` as a replacement for `sudo`.
-
-The system is based on Ubuntu 26.04.
+NoSU converts an Ubuntu 26.04 LTS server so that it has no setuid or setgid
+files, and root is only reachable through `run0`, authenticated by `polkit`.
 
 > **Note**
-> This is a concept project, work in progess and not intended for production use.
+> This is a concept project, work in progress and not intended for production use.
 
-## Requirements
+## What the conversion does
 
-- [Vagrant](https://www.vagrantup.com/)
-- [systemd v256](https://github.com/systemd/systemd) or later.
-- [polkit 127](https://github.com/polkit-org/polkit) or later.
-- Ansible [community.general 10.2.0](https://github.com/ansible-collections/community.general)
-  or later if you want to use `run0` as a `become_method` in Ansible.
+`ansible/convert.yml` converts a stock server in place:
+
+- Adds the given users to an administrator group, which a `polkit` rule makes
+  the administrators. `run0` asks for the user's own password.
+- Purges `sudo`, `sudo-rs` and with them the `ubuntu-minimal` metapackage, pins
+  them so `apt` cannot install them again, and deletes `/etc/sudoers.d`. There
+  is no `sudo` symlink to `run0`.
+- Removes the setuid and setgid bits below `/usr` and `/opt` with
+  `dpkg-statoverride`, so package upgrades keep them removed.
+- Gives `newuidmap` and `newgidmap` file capabilities, which rootless Podman
+  needs to map multiple UIDs, and restores them after `apt` runs `dpkg`.
+- Mounts `/boot`, `/boot/efi`, `/home` and `/var/tmp` with `nosuid`.
+- Installs and enables AppArmor and `auditd`; no additional AppArmor profiles
+  are written.
+
+### Exceptions
+
+- `/` is not mounted `nosuid`, as that also disables file capabilities. `/snap`
+  is not either.
+- These files have file capabilities: `newuidmap`, `newgidmap`, `ping`,
+  `mtr-packet`, `gst-ptp-helper` and, with `snapd`, `snap-confine`.
+
+### What stops working
+
+- `passwd`, `chsh`, `chfn`, `chage`, `expiry`, `gpasswd`, `newgrp` and `su` no
+  longer give a normal user any privilege. Administrators run them with `run0`,
+  for example `run0 passwd alice`.
+- Normal users cannot mount filesystems (`mount`, `umount`, `fusermount3`,
+  `ntfs-3g`).
+- Normal users cannot use `crontab`; use `systemd` user timers.
+- `ssh-agent` loses the protection against being traced that its setgid bit
+  gave it.
+
+## Convert a server
+
+The conversion removes `sudo`, so test it on a server you can rebuild. Every
+administrator must already have a password, as the `root` account is locked; the
+playbook stops before changing anything otherwise.
+
+From a checkout of this repository on the server:
+
+```sh
+sudo apt-get install ansible
+sudo ansible-playbook -i 'localhost,' -c local \
+  -e '{"nosu_admin_users": ["alice"]}' ansible/convert.yml
+run0 systemctl reboot
+```
+
+`sudo` is gone once the playbook has finished, hence `run0` for the reboot.
+
+- `nosu_admin_users` (required): existing users with a password. They are added
+  to the administrator group.
+- `nosu_admin_group` (default `wheel`): the group `polkit` treats as
+  administrators.
+
+### After package changes
+
+After every `dpkg` run started by `apt`, `/usr/local/sbin/nosu-audit` makes `apt`
+exit non-zero if a setuid or setgid file exists below `/usr` or `/opt`. The
+packages are already installed at that point; run the playbook again with
+`run0` to strip the bits. Running `dpkg` directly does not trigger the audit.
+
+## Example: a Podman quadlet with an encrypted credential
+
+`ansible/playbook.yml` uses `community.general.run0` as its `become_method` and
+starts a web server as a rootless Podman quadlet. Its secret is encrypted with
+the [`systemd_creds_encrypt` module](https://docs.ansible.com/ansible/latest/collections/community/general/systemd_creds_encrypt_module.html)
+for a user unit; see
+[System and Service Credentials](https://systemd.io/CREDENTIALS/).
+
+On a converted server:
+
+```sh
+run0 ansible-playbook -i 'localhost,' -c local ansible/playbook.yml
+run0 --user=container-nginx systemctl --user status nginx
+curl -s http://localhost:8080
+run0 --user=container-nginx podman logs nginx
+```
+
+The service starts again after a reboot. The secret on the index page is written
+into the running container, so run the playbook again to restore it.
+
+The test below uses the collections in Ubuntu's `ansible` package. It does not
+cover the newer versions pinned in `ansible/requirements.yml`.
+
+## Testing
+
+```sh
+tests/vm/test.sh
+```
+
+This boots a throwaway Ubuntu 26.04 cloud image in `qemu` with KVM, runs the
+conversion playbook twice and the Podman playbook, reboots the VM and checks the
+result.
+
+It requires `qemu-system-x86_64`, `qemu-img`, `cloud-localds`, `gpgv`, `curl`,
+`flock`, the OpenSSH client, the `ubuntu-keyring` package and read and write
+access to `/dev/kvm`.
+
+The `VM test` GitHub Actions workflow runs the same script on pull requests and
+on pushes to `main`.
+
+`tests/vm/run.sh` runs a single command in such a VM:
+
+```sh
+tests/vm/run.sh uname -a
+tests/vm/run.sh sudo bash -s < guest-script.sh
+```
+
+As with `ssh`, the guest shell parses the command; standard input and the exit
+status are passed through. The guest user `nosu` has passwordless `sudo`.
+
+The image's signature and checksum are verified, and it is cached in
+`~/.cache/nosu-vm`; old images are not removed. The defaults can be changed with
+`VM_SSH_PORT` (2222), `VM_MEMORY` (4096 MiB), `VM_CPUS` (2), `VM_DISK` (20G),
+`VM_BOOT_TIMEOUT` (300 seconds) and `VM_CACHE_DIR`. With `VM_AFTER_REBOOT` set,
+the first command must schedule a reboot, and the variable's command then runs in
+the new boot.
+
+`tests/vm/inventory.sh` lists the setuid and setgid files, file capabilities and
+mounts of a guest; `tests/vm/baseline.txt` is its output for the stock image.
 
 ## `run0`
 
 See [this thread from @poettering](https://mastodon.social/@pid_eins/112353324518585654)
-and the [systemd changelog](https://github.com/systemd/systemd/releases/)
-for more information.
-
-## `systemd-creds`
-
-See [System and Service Credentials](https://systemd.io/CREDENTIALS/) for more
-information.
-
-## Setup
-
-- Start the VM: `vagrant up`.
-- SSH into the VM: `vagrant ssh`.
-- Build the latest release of `systemd` if it's not already installed:
-  `/vagrant/scripts/build_systemd.sh`.
-- Build the latest release of `polkit` if it's not already installed:
-  `/vagrant/scripts/build_polkit.sh`.
-- Create an initial privileged `polkit` rule:
-  `sudo /vagrant/scripts/privileged_polkit_rule.sh`.
-
-  The script will create the `wheel` group and add the `vagrant` user to it.
-  The `polkit` rule will allow member `vagrant` of the `wheel` group to run any command
-  without authentication.
-
-- Exit and reboot the VM using `vagrant reload`.
-- After the reboot, SSH into the VM again and verify that the system is running
-  `systemd v256` or later with `systemd --version` and that `polkit` is running
-  the latest version with `pkaction --version`.
-- Remove the `sudo`, related packages and set `apt` preferences so that `sudo`
-  can't be installed again: `run0 /vagrant/scripts/remove_sudo.sh`.
-  `sudo` will now only be a symlink to `run0`.
-  `pkexec` will have the suid bit removed and will be owned by root,
-  so it can't be used to gain root privileges.
-- Ensure `apparmor` and `auditd` is installed, configured and enabled
-  by running `run0 /vagrant/scripts/configure_apparmor.sh`.
-- Exit and reboot the VM again using `vagrant reload`.
-- After the reboot, SSH into the VM again and verify that `sudo` is no longer
-  available (`ls -l "$(which sudo)"` and `sudo --version`) and verify apparmor status
-  (`aa-status`).
-
-## Usage: Using `run0` as a `become_method` in Ansible
-
-Note that systemd v258 or later is required if you want to use encrypted
-credentials in an user context.
-
-```sh
-uv venv "${HOME}/ansible-venv"
-source "${HOME}/ansible-venv/bin/activate"
-uv pip install ansible
-```
-
-- The `run0` module is used as a `become_method` in the example playbook:
-  `become_method: community.general.run0`
-
-  And as a test, we'll run an playbook that will start a web server as a
-  Podman quadlet, the quadlet also uses the [systemd-creds encrypt module](https://docs.ansible.com/ansible/latest/collections/community/general/systemd_creds_encrypt_module.html)
-  in an user context.
-
-  ```sh
-   ansible-galaxy install --force -r /vagrant/ansible/requirements.yml
-   ansible-playbook -i 'localhost,' -c local /vagrant/ansible/playbook.yml
-  ```
-
-  Verify that the web server is running:
-
-  ```sh
-  run0 --user=container-nginx systemctl --user status nginx
-  curl -s http://localhost:8080
-  run0 --user=container-nginx podman logs nginx
-  ```
-
-  Reboot the server and perform the same test to verify that the web server is
-  still running and monitor the journal for any issues.
+and the [systemd changelog](https://github.com/systemd/systemd/releases/).
