@@ -6,8 +6,9 @@
 #        tests/vm/run.sh sudo bash -s < guest-script.sh
 #
 # As with ssh, the guest shell parses COMMAND; stdin and the exit status are passed through.
-# With VM_AFTER_REBOOT set, COMMAND must schedule a reboot; that command then runs in the new boot.
-# Environment: VM_AFTER_REBOOT, VM_SSH_PORT, VM_MEMORY (MiB), VM_CPUS, VM_DISK, VM_BOOT_TIMEOUT (seconds), VM_CACHE_DIR.
+# VM_AFTER_REBOOT holds one command per line, each run in a new boot; every earlier command schedules the reboot.
+# VM_EXTRA_DISK adds a blank disk of that size, found in the guest as /dev/disk/by-id/virtio-nosuextra.
+# Also: VM_SSH_PORT, VM_MEMORY (MiB), VM_CPUS, VM_DISK, VM_BOOT_TIMEOUT (seconds), VM_CACHE_DIR.
 
 set -Eeuo pipefail
 shopt -s inherit_errexit
@@ -27,6 +28,7 @@ readonly MEMORY="${VM_MEMORY:-4096}"
 readonly CPUS="${VM_CPUS:-2}"
 readonly DISK="${VM_DISK:-20G}"
 readonly BOOT_TIMEOUT="${VM_BOOT_TIMEOUT:-300}"
+readonly EXTRA_DISK="${VM_EXTRA_DISK:-}"
 readonly AFTER_REBOOT="${VM_AFTER_REBOOT:-}"
 readonly CACHE_DIR="${VM_CACHE_DIR:-${XDG_CACHE_HOME:-${HOME}/.cache}/nosu-vm}"
 
@@ -175,6 +177,17 @@ USERDATA
 }
 
 boot_vm() {
+  local -a extra=()
+
+  if [[ -n ${EXTRA_DISK} ]]; then
+    qemu-img create -q -f qcow2 "${workdir}/extra.qcow2" "${EXTRA_DISK}"
+    extra=(
+      -drive "file=${workdir}/extra.qcow2,if=none,id=extra,format=qcow2"
+      # A high PCI slot, as the firmware boots from the first disk.
+      -device 'virtio-blk-pci,drive=extra,serial=nosuextra,addr=0x10'
+    )
+  fi
+
   qemu-img create -q -f qcow2 -b "${base_image}" -F qcow2 "${workdir}/disk.qcow2" "${DISK}"
 
   qemu-system-x86_64 \
@@ -184,6 +197,7 @@ boot_vm() {
     -drive "file=${workdir}/seed.img,if=virtio,format=raw" \
     -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:${SSH_PORT}-:22" \
     -device virtio-net-pci,netdev=net0 \
+    "${extra[@]}" \
     </dev/null 2>"${workdir}/qemu.log" &
   qemu_pid=$!
 }
@@ -244,9 +258,9 @@ wait_for_reboot() {
 }
 
 main() {
-  local -a command=("$@")
+  local -a command=("$@") later=()
   local status=0
-  local boot_id=''
+  local boot_id='' step
 
   if ((${#command[@]} == 0)); then
     command=(uname -a)
@@ -266,14 +280,19 @@ main() {
   wait_for_vm
 
   if [[ -n ${AFTER_REBOOT} ]]; then
+    mapfile -t later <<<"${AFTER_REBOOT}"
     boot_id="$(guest -n cat "${BOOT_ID}")"
   fi
   guest "${command[@]}" || status=$?
-  if ((status == 0)) && [[ -n ${AFTER_REBOOT} ]]; then
+  for step in "${later[@]}"; do
+    if ((status != 0)); then
+      break
+    fi
     wait_for_reboot "${boot_id}"
     wait_for_vm
-    guest -n "${AFTER_REBOOT}" || status=$?
-  fi
+    boot_id="$(guest -n cat "${BOOT_ID}")"
+    guest -n "${step}" || status=$?
+  done
   return "${status}"
 }
 

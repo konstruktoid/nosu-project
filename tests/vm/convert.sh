@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 #
 # Convert a fresh guest twice, start the Podman quadlet and schedule a reboot; tests/vm/test.sh runs this.
+#
+# Usage: convert.sh default|separate-usr
 
 set -Eeuo pipefail
 shopt -s inherit_errexit
@@ -11,6 +13,8 @@ export DEBIAN_FRONTEND=noninteractive
 readonly ADMIN='nosu'
 readonly PASSWORD_FILE="/home/${ADMIN}/admin-password"
 readonly HOME_IMAGE='/var/lib/nosu-home.img'
+readonly VAR_TMP_IMAGE='/var/lib/nosu-var-tmp.img'
+readonly COLLECTIONS='/var/lib/nosu-collections'
 readonly NESTED='/usr/local/lib/nosu-nested'
 readonly NOAUTO='/mnt/nosu-noauto'
 readonly OPT_TARGET='/var/lib/nosu-opt'
@@ -18,20 +22,36 @@ readonly OPT_TARGET='/var/lib/nosu-opt'
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly repo
 
+# The versions in requirements.yml, searched before the ones Ubuntu's ansible package ships.
+install_collections() {
+  local module doc
+
+  export ANSIBLE_COLLECTIONS_PATH="${COLLECTIONS}"
+  ansible-galaxy collection install -r "${repo}/ansible/requirements.yml" -p "${COLLECTIONS}"
+  for module in ansible.posix.mount community.general.capabilities containers.podman.podman_secret; do
+    doc="$(ansible-doc "${module}")"
+    if ! grep -qF "${COLLECTIONS}/" <<<"${doc}"; then
+      printf '%s is not loaded from the pinned collections\n' "${module}" >&2
+      return 1
+    fi
+  done
+}
+
 convert() {
   ansible-playbook -i 'localhost,' -c local -e "{\"nosu_admin_users\": [\"${ADMIN}\"]}" \
     "$@" "${repo}/ansible/convert.yml"
 }
 
-# Moves /home to its own filesystem, which the conversion must keep mounted.
-separate_home() {
-  truncate --size=2G "${HOME_IMAGE}"
-  mkfs.ext4 -q "${HOME_IMAGE}"
-  mount -o loop "${HOME_IMAGE}" /mnt
-  cp -a /home/. /mnt/
+# Moves a directory to its own filesystem, which the conversion must keep mounted.
+# Arguments: directory, image file
+separate_filesystem() {
+  truncate --size=2G "$2"
+  mkfs.ext4 -q "$2"
+  mount -o loop "$2" /mnt
+  cp -a "$1/." /mnt/
   umount /mnt
-  printf '%s /home ext4 loop 0 2\n' "${HOME_IMAGE}" >>/etc/fstab
-  mount /home
+  printf '%s %s ext4 loop 0 2\n' "$2" "$1" >>/etc/fstab
+  mount "$1"
 }
 
 # Runs the conversion, which must fail with the given message; further arguments go to ansible-playbook.
@@ -53,26 +73,20 @@ add_filesystems() {
   mount /srv
 }
 
-main() {
-  local second password
+convert_twice() {
+  local second
 
-  apt-get update -qq
-  apt-get install -qq --assume-yes ansible >/dev/null
-  separate_home
-  add_filesystems
-
-  # The playbook must stop before changing anything while the administrator has no password.
-  if convert; then
-    printf 'conversion accepted an administrator without a password\n' >&2
+  convert
+  second="$(convert)"
+  printf '%s\n' "${second}"
+  if ! grep -Eq 'changed=0 .*failed=0' <<<"${second}"; then
+    printf 'second run reported changes\n' >&2
     return 1
   fi
+}
 
-  # Throwaway guest password, kept for the checks after the reboot and never shown.
-  password="$(head -c 24 /dev/urandom | base64)"
-  install -m 0600 -o "${ADMIN}" -g "${ADMIN}" /dev/null "${PASSWORD_FILE}"
-  printf '%s\n' "${password}" >"${PASSWORD_FILE}"
-  printf '%s:%s\n' "${ADMIN}" "${password}" | chpasswd
-
+# Converts a guest with separate filesystems, odd fstab entries and layouts the playbook must refuse.
+convert_default_layout() {
   # Mounts without an fstab entry must stop the playbook: any lacking nosuid, and any on /var/tmp.
   mount -t tmpfs tmpfs /media
   expect_refusal '/media is mounted but has no fstab entry'
@@ -87,6 +101,8 @@ main() {
   expect_refusal '/var/tmp/nosu-below is mounted below /var/tmp'
   umount /var/tmp/nosu-below
   rmdir /var/tmp/nosu-below
+
+  separate_filesystem /var/tmp "${VAR_TMP_IMAGE}"
 
   printf '%s\n' 'nosu-space /mnt/nosu\040space tmpfs noauto 0 0' >>/etc/fstab
   expect_refusal 'has an escaped fstab field'
@@ -122,19 +138,13 @@ main() {
   ln -s "${OPT_TARGET}" /opt
   install -m 4755 /usr/bin/true /opt/nosu-setuid
 
-  convert
+  convert_twice
   if [[ -u ${OPT_TARGET}/nosu-setuid ]]; then
     printf 'conversion skipped a symlinked path\n' >&2
     return 1
   fi
   if [[ -u ${NESTED}/setuid ]]; then
     printf 'conversion skipped a nested filesystem\n' >&2
-    return 1
-  fi
-  second="$(convert)"
-  printf '%s\n' "${second}"
-  if ! grep -Eq 'changed=0 .*failed=0' <<<"${second}"; then
-    printf 'second run reported changes\n' >&2
     return 1
   fi
   umount "${NESTED}"
@@ -156,6 +166,36 @@ main() {
     ! grep -Eq "^nosu-noauto ${NOAUTO}/ tmpfs [^ ]*nosuid" /etc/fstab || findmnt --mountpoint "${NOAUTO}"; then
     printf 'a trailing-slash entry was duplicated or not edited, or the noauto one was mounted\n' >&2
     return 1
+  fi
+}
+
+main() {
+  local scenario="${1:?scenario}" password
+
+  apt-get update -qq
+  apt-get install -qq --assume-yes ansible git >/dev/null
+  install_collections
+  if [[ ${scenario} == 'default' ]]; then
+    separate_filesystem /home "${HOME_IMAGE}"
+    add_filesystems
+  fi
+
+  # The playbook must stop before changing anything while the administrator has no password.
+  if convert; then
+    printf 'conversion accepted an administrator without a password\n' >&2
+    return 1
+  fi
+
+  # Throwaway guest password, kept for the checks after the reboot and never shown.
+  password="$(head -c 24 /dev/urandom | base64)"
+  install -m 0600 -o "${ADMIN}" -g "${ADMIN}" /dev/null "${PASSWORD_FILE}"
+  printf '%s\n' "${password}" >"${PASSWORD_FILE}"
+  printf '%s:%s\n' "${ADMIN}" "${password}" | chpasswd
+
+  if [[ ${scenario} == 'default' ]]; then
+    convert_default_layout
+  else
+    convert_twice
   fi
 
   ansible-playbook -i 'localhost,' -c local "${repo}/ansible/playbook.yml"

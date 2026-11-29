@@ -109,9 +109,12 @@ cover the newer versions pinned in `ansible/requirements.yml`.
 tests/vm/test.sh
 ```
 
-This boots a throwaway Ubuntu 26.04 cloud image in `qemu` with KVM, runs the
-conversion playbook twice and the Podman playbook, reboots the VM and checks the
-result.
+This boots throwaway Ubuntu 26.04 cloud images in `qemu` with KVM. Each runs the
+conversion playbook twice and the Podman playbook with the collections from
+`ansible/requirements.yml`, reboots and checks the result. The `default` run has
+separate `/home` and `/var/tmp` filesystems and layouts the playbook must refuse.
+The `separate-usr` run moves `/usr` to its own disk first and bind mounts `/home`
+and `/var/tmp`. Name one to run only that.
 
 It requires `qemu-system-x86_64`, `qemu-img`, `cloud-localds`, `gpgv`, `curl`,
 `flock`, the OpenSSH client, the `ubuntu-keyring` package and read and write
@@ -134,8 +137,8 @@ The image's signature and checksum are verified, and it is cached in
 `~/.cache/nosu-vm`; old images are not removed. The defaults can be changed with
 `VM_SSH_PORT` (2222), `VM_MEMORY` (4096 MiB), `VM_CPUS` (2), `VM_DISK` (20G),
 `VM_BOOT_TIMEOUT` (300 seconds) and `VM_CACHE_DIR`. With `VM_AFTER_REBOOT` set,
-the first command must schedule a reboot, and the variable's command then runs in
-the new boot.
+each line of the variable runs in a new boot, and every command before it must
+schedule that reboot. `VM_EXTRA_DISK` adds a blank disk of the given size.
 
 `tests/vm/inventory.sh` lists the setuid and setgid files, file capabilities and
 mounts of a guest; `tests/vm/baseline.txt` is its output for the stock image.

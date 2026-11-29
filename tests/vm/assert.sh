@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 #
 # Check a converted and rebooted guest. Runs as root; every failed check is reported.
+#
+# Usage: assert.sh default|separate-usr
 
 set -Eeuo pipefail
 shopt -s inherit_errexit extglob
@@ -77,6 +79,7 @@ check_files() {
   fi
 }
 
+# Arguments: mount points the scenario must have besides the common ones
 check_mounts() {
   local mounts found target
 
@@ -84,7 +87,7 @@ check_mounts() {
   found="$(awk '$1 != "/" && $1 != "/usr" && $1 !~ "^/snap/" && $2 != "autofs" && "," $3 "," !~ ",nosuid,"' <<<"${mounts}")"
   expect_empty 'every mount except /, /usr, /snap and autofs is nosuid' "${found}"
 
-  for target in /boot /boot/efi /home /srv /var/tmp; do
+  for target in /boot /boot/efi /home /var/tmp "$@"; do
     if findmnt --mountpoint "${target}" >/dev/null; then
       pass "${target} is a mount point"
     else
@@ -209,16 +212,32 @@ check_symlink_audit() {
   fi
 }
 
-# tests/vm/convert.sh moved /home to its own filesystem before the conversion.
-check_home_filesystem() {
-  local source
+# tests/vm/convert.sh moved these directories to their own filesystems before the conversion.
+check_loop_filesystems() {
+  local target source
 
-  # A self-bind of the old directory would name the root device here instead.
-  source="$(findmnt --noheadings --output SOURCE --mountpoint /home)"
-  if [[ ${source} == /dev/loop+([0-9]) ]]; then
-    pass '/home is still its own filesystem'
+  for target in /home /var/tmp; do
+    # A self-bind of the old directory would name the root device here instead.
+    source="$(findmnt --noheadings --output SOURCE --mountpoint "${target}")"
+    if [[ ${source} == /dev/loop+([0-9]) ]]; then
+      pass "${target} is still its own filesystem"
+    else
+      fail "${target} is mounted from ${source}"
+    fi
+  done
+}
+
+# tests/vm/separate-usr.sh moved /usr to the extra disk before the conversion.
+check_separate_usr() {
+  local source device options
+
+  source="$(findmnt --noheadings --output SOURCE --mountpoint /usr)"
+  device="$(readlink -f /dev/disk/by-id/virtio-nosuextra)"
+  options="$(findmnt --noheadings --output OPTIONS --mountpoint /usr)"
+  if [[ ${source} == "${device}" && ",${options}," != *,nosuid,* ]]; then
+    pass '/usr is on its own disk without nosuid'
   else
-    fail "/home is mounted from ${source}"
+    fail "/usr is mounted from ${source} with ${options}"
   fi
 }
 
@@ -262,13 +281,50 @@ check_reinstall() {
   check_files
 }
 
+# A newer version of a package, repacked from the current one, as no real upgrade is available.
+check_upgrade() {
+  local version listing now
+  local -a debs
+
+  version="$(dpkg-query --show --showformat='${Version}' uidmap)+nosutest"
+  (cd -- "${workdir}" && apt-get download uidmap) >"${workdir}/upgrade.log" 2>&1
+  debs=("${workdir}"/uidmap_*.deb)
+  listing="$(dpkg-deb --contents "${debs[0]}")"
+  dpkg-deb --raw-extract "${debs[0]}" "${workdir}/upgrade"
+  sed -i "s/^Version: .*/Version: ${version}/" "${workdir}/upgrade/DEBIAN/control"
+  dpkg-deb --build "${workdir}/upgrade" "${workdir}/upgraded.deb" >/dev/null
+  # The extracted helpers are setuid and would fail the file checks.
+  rm -rf -- "${workdir:?}/upgrade"
+
+  if apt-get install --assume-yes "${workdir}/upgraded.deb" >"${workdir}/upgrade.log" 2>&1; then
+    now="$(dpkg-query --show --showformat='${Version}' uidmap)"
+  else
+    now='failed'
+    cat -- "${workdir}/upgrade.log"
+  fi
+  # The check means nothing unless the package ships a setuid helper.
+  if [[ ${now} == "${version}" ]] && grep -qE '^-rws.*/newuidmap$' <<<"${listing}"; then
+    pass 'upgrading uidmap passes the audit'
+  else
+    fail "uidmap upgrade: version ${now}, expected ${version}"
+  fi
+  check_files
+}
+
 main() {
+  local scenario="${1:?scenario}"
+
   trap cleanup EXIT
   workdir="$(mktemp -d)"
 
   check_files
-  check_mounts
-  check_home_filesystem
+  if [[ ${scenario} == 'default' ]]; then
+    check_mounts /srv
+    check_loop_filesystems
+  else
+    check_mounts /usr
+    check_separate_usr
+  fi
   check_sudo
   check_authentication
   check_podman
@@ -276,6 +332,7 @@ main() {
   check_symlink_audit
   check_audit
   check_reinstall
+  check_upgrade
 
   if ((failures > 0)); then
     printf '%d check(s) failed\n' "${failures}"
