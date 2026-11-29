@@ -19,21 +19,24 @@ files, and root is only reachable through `run0`, authenticated by `polkit`.
   `dpkg-statoverride`, so package upgrades keep them removed.
 - Gives `newuidmap` and `newgidmap` file capabilities, which rootless Podman
   needs to map multiple UIDs, and restores them after `apt` runs `dpkg`.
-- Adds `nosuid` to every filesystem in `fstab`, and bind mounts `/home` and
-  `/var/tmp` onto themselves with `nosuid` when they have no entry. Entries that
-  are not mounted are only edited.
+- Adds `nosuid` to every filesystem in `fstab` except `/`, `/usr` and `/snap`,
+  and bind mounts `/home` and `/var/tmp` onto themselves with `nosuid` when
+  they have no entry. Entries that are not mounted are only edited.
 - Stops before changing anything if a mount without `nosuid`, or `/home` or
   `/var/tmp`, is mounted without an `fstab` entry, for example by a `systemd`
   mount unit or a running rootful container. It ends by verifying that every
-  mount has `nosuid`.
+  mount except the exceptions below has `nosuid`.
+- Also stops if a filesystem is mounted below a directory it would bind mount,
+  if an `fstab` entry has an escaped field such as `\040`, or if `/usr` has
+  `nosuid`.
 - Installs and enables AppArmor and `auditd`; no additional AppArmor profiles
   are written.
 
 ### Exceptions
 
-- `/` is not mounted `nosuid`, as that also disables file capabilities. `/snap`
-  is not either. `autofs` and `nsfs` mounts, which hold no files of their own,
-  are not checked.
+- `/` and a separate `/usr` are not given `nosuid`, as that also disables file
+  capabilities. `/snap` is not either. `autofs` and `nsfs` mounts, which hold no
+  files of their own, are not checked.
 - These files have file capabilities: `newuidmap`, `newgidmap`, `ping`,
   `mtr-packet`, `gst-ptp-helper` and, with `snapd`, `snap-confine`.
 

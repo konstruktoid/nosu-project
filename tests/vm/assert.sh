@@ -81,8 +81,8 @@ check_mounts() {
   local mounts found target
 
   mounts="$(findmnt --raw --noheadings --output TARGET,FSTYPE,OPTIONS)"
-  found="$(awk '$1 != "/" && $1 !~ "^/snap/" && $2 != "autofs" && "," $3 "," !~ ",nosuid,"' <<<"${mounts}")"
-  expect_empty 'every mount except /, /snap and autofs is nosuid' "${found}"
+  found="$(awk '$1 != "/" && $1 != "/usr" && $1 !~ "^/snap/" && $2 != "autofs" && "," $3 "," !~ ",nosuid,"' <<<"${mounts}")"
+  expect_empty 'every mount except /, /usr, /snap and autofs is nosuid' "${found}"
 
   for target in /boot /boot/efi /home /srv /var/tmp; do
     if findmnt --mountpoint "${target}" >/dev/null; then

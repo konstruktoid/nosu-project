@@ -19,7 +19,7 @@ readonly repo
 
 convert() {
   ansible-playbook -i 'localhost,' -c local -e "{\"nosu_admin_users\": [\"${ADMIN}\"]}" \
-    "${repo}/ansible/convert.yml"
+    "$@" "${repo}/ansible/convert.yml"
 }
 
 # Moves /home to its own filesystem, which the conversion must keep mounted.
@@ -33,12 +33,13 @@ separate_home() {
   mount /home
 }
 
-# Runs the conversion, which must fail with the given message.
+# Runs the conversion, which must fail with the given message; further arguments go to ansible-playbook.
 expect_refusal() {
-  local output
+  local message="$1" output
+  shift
 
-  if output="$(convert)" || ! grep -qF "$1" <<<"${output}"; then
-    printf 'conversion did not fail with "%s":\n%s\n' "$1" "${output}" >&2
+  if output="$(convert "$@")" || ! grep -qF "${message}" <<<"${output}"; then
+    printf 'conversion did not fail with "%s":\n%s\n' "${message}" "${output}" >&2
     return 1
   fi
 }
@@ -79,12 +80,36 @@ main() {
   expect_refusal '/var/tmp is mounted but has no fstab entry'
   umount /var/tmp
 
+  # A bind mount of /var/tmp would hide this one.
+  mkdir /var/tmp/nosu-below
+  mount -t tmpfs -o nosuid tmpfs /var/tmp/nosu-below
+  expect_refusal '/var/tmp/nosu-below is mounted below /var/tmp'
+  umount /var/tmp/nosu-below
+  rmdir /var/tmp/nosu-below
+
+  printf '%s\n' 'nosu-space /mnt/nosu\040space tmpfs noauto 0 0' >>/etc/fstab
+  expect_refusal 'has an escaped fstab field'
+  sed -i '/^nosu-space /d' /etc/fstab
+
+  expect_refusal 'nosu_setid_paths must be absolute paths' -e '{"nosu_setid_paths": ["/opt/a b"]}'
+
   # The final verification must catch a live mount that differs from its fstab entry.
   mount -t tmpfs tmpfs /media
   printf 'nosu-media /media tmpfs nosuid 0 0\n' >>/etc/fstab
   expect_refusal 'Mounted without nosuid: /media'
   umount /media
   sed -i '/^nosu-media /d' /etc/fstab
+
+  # Stands in for a separate /usr, which must stay without nosuid for the file capabilities to work.
+  printf '/usr /usr none bind 0 0\n' >>/etc/fstab
+  mount --bind /usr /usr
+
+  mount -o remount,bind,nosuid /usr
+  expect_refusal '/usr has nosuid in /proc/self/mounts'
+  mount -o remount,bind,suid /usr
+  sed -i 's|^/usr /usr none bind |/usr /usr none bind,nosuid |' /etc/fstab
+  expect_refusal '/usr has nosuid in /etc/fstab'
+  sed -i 's|^/usr /usr none bind,nosuid |/usr /usr none bind |' /etc/fstab
 
   # A setuid file on a filesystem mounted below /usr.
   mkdir "${NESTED}"
@@ -104,6 +129,15 @@ main() {
   fi
   umount "${NESTED}"
   rmdir "${NESTED}"
+
+  if ! findmnt --noheadings --output OPTIONS --mountpoint /usr | awk '"," $0 "," ~ ",nosuid," { exit 1 }' ||
+    ! grep -qx '/usr /usr none bind 0 0' /etc/fstab; then
+    printf 'conversion added nosuid to /usr\n' >&2
+    return 1
+  fi
+  # Removed before the reboot, as the initramfs would try to mount a /usr entry.
+  sed -i '\|^/usr /usr |d' /etc/fstab
+  umount --lazy /usr
 
   if ! grep -Eq "^nosu-noauto ${NOAUTO} tmpfs [^ ]*nosuid" /etc/fstab || findmnt --mountpoint "${NOAUTO}"; then
     printf 'the noauto entry was not edited, or was mounted\n' >&2
