@@ -3,7 +3,7 @@
 # Check a converted and rebooted guest. Runs as root; every failed check is reported.
 
 set -Eeuo pipefail
-shopt -s inherit_errexit
+shopt -s inherit_errexit extglob
 
 PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
 export PATH
@@ -16,8 +16,9 @@ readonly CONTAINER_USER='container-nginx'
 readonly PASSWORD_FILE="/home/${ADMIN}/admin-password"
 # Matches container_secret in ansible/playbook.yml.
 readonly SECRET='should_be_a_lookup_from_vault'
-# run0.py exits with this when no password prompt appeared.
-readonly NO_PROMPT=97
+readonly NESTED='/usr/local/lib/nosu-nested'
+# What polkit's text agent prints when it rejects the authentication.
+readonly REJECTED='AUTHENTICATION FAILED'
 
 here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 readonly here
@@ -116,7 +117,7 @@ check_run0() {
 
   python3 -I "${here}/run0.py" "$4" runuser -u "$3" -- run0 true >"${workdir}/run0.log" 2>&1 || status=$?
   if [[ $2 == 'granted' && ${status} -eq 0 ]] ||
-    [[ $2 == 'denied' && ${status} -ne 0 && ${status} -ne ${NO_PROMPT} ]]; then
+    { [[ $2 == 'denied' && ${status} -ne 0 ]] && grep -qF "${REJECTED}" "${workdir}/run0.log"; }; then
     pass "$1"
   else
     fail "$1 (status ${status})"
@@ -174,6 +175,37 @@ check_podman() {
   fi
 }
 
+# The audit must also search filesystems mounted below the directories it is given.
+check_nested_audit() {
+  local status=0
+
+  mkdir -- "${NESTED}"
+  mount -t tmpfs tmpfs "${NESTED}"
+  install -m 4755 /usr/bin/true "${NESTED}/setuid"
+  nosu-audit /usr /opt >"${workdir}/nested.log" 2>&1 || status=$?
+  umount -- "${NESTED}"
+  rmdir -- "${NESTED}"
+
+  if ((status != 0)) && grep -qF "${NESTED}/setuid" "${workdir}/nested.log"; then
+    pass 'the audit searches nested filesystems'
+  else
+    fail "the audit missed a nested filesystem (status ${status})"
+  fi
+}
+
+# tests/vm/convert.sh moved /home to its own filesystem before the conversion.
+check_home_filesystem() {
+  local source
+
+  # A self-bind of the old directory would name the root device here instead.
+  source="$(findmnt --noheadings --output SOURCE --mountpoint /home)"
+  if [[ ${source} == /dev/loop+([0-9]) ]]; then
+    pass '/home is still its own filesystem'
+  else
+    fail "/home is mounted from ${source}"
+  fi
+}
+
 # Installs a package with a setuid file; apt must then report the failed audit.
 check_audit() {
   local package='nosu-audit-test' status=0
@@ -220,9 +252,11 @@ main() {
 
   check_files
   check_mounts
+  check_home_filesystem
   check_sudo
   check_authentication
   check_podman
+  check_nested_audit
   check_audit
   check_reinstall
 

@@ -19,7 +19,11 @@ files, and root is only reachable through `run0`, authenticated by `polkit`.
   `dpkg-statoverride`, so package upgrades keep them removed.
 - Gives `newuidmap` and `newgidmap` file capabilities, which rootless Podman
   needs to map multiple UIDs, and restores them after `apt` runs `dpkg`.
-- Mounts `/boot`, `/boot/efi`, `/home` and `/var/tmp` with `nosuid`.
+- Mounts `/boot`, `/boot/efi`, `/home` and `/var/tmp` with `nosuid`. An existing
+  `fstab` entry keeps its source and gets the option added; `/home` and
+  `/var/tmp` without one are bind mounted onto themselves. The playbook stops
+  before changing anything if one of the four is mounted without an `fstab`
+  entry. Other filesystems are left as they are.
 - Installs and enables AppArmor and `auditd`; no additional AppArmor profiles
   are written.
 

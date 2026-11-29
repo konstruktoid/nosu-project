@@ -19,7 +19,7 @@ main() {
     return 64
   fi
 
-  found="$(find "$@" -xdev -type f -perm /6000 -printf '%m %u:%g %p\n')"
+  found="$(find "$@" -type f -perm /6000 -printf '%m %u:%g %p\n')"
   if [[ -n ${found} ]]; then
     printf 'nosu-audit: setuid or setgid files found; rerun ansible/convert.yml:\n%s\n' "${found}" >&2
     return 1

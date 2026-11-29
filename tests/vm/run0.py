@@ -2,7 +2,7 @@
 
 Usage: run0.py PASSWORD_FILE COMMAND [ARG...]
 
-Exits with the command's status, or 97 when it never asked for a password.
+Exits with the command's status, 97 when it never asked for a password, or 98 when it was killed.
 """
 
 import os
@@ -10,11 +10,22 @@ import pty
 import select
 import signal
 import sys
+import termios
 import time
 
 NO_PROMPT = 97
+KILLED = 98
 PROMPT = b"Password:"
 TIMEOUT = 600
+
+
+def echo_disabled(terminal: int, deadline: float) -> bool:
+    """Wait for the prompting program to disable echo, which discards earlier input."""
+    while termios.tcgetattr(terminal)[3] & termios.ECHO:
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+    return True
 
 
 def main() -> int:
@@ -31,8 +42,8 @@ def main() -> int:
     answered = False
     deadline = time.monotonic() + TIMEOUT
     while True:
-        ready, _, _ = select.select([terminal], [], [], max(0, deadline - time.monotonic()))
-        if not ready:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([terminal], [], [], remaining)[0]:
             os.kill(pid, signal.SIGKILL)
             break
         try:
@@ -45,10 +56,15 @@ def main() -> int:
         if not answered:
             seen += data
             if PROMPT in seen:
+                if not echo_disabled(terminal, deadline):
+                    os.kill(pid, signal.SIGKILL)
+                    break
                 os.write(terminal, password + b"\n")
                 answered = True
 
     status = os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1])
+    if status < 0:
+        return KILLED
     return status if answered else NO_PROMPT
 
 
