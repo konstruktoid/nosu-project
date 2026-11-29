@@ -193,6 +193,22 @@ check_nested_audit() {
   fi
 }
 
+check_symlink_audit() {
+  local status=0
+
+  mkdir -- "${workdir}/target"
+  ln -s -- "${workdir}/target" "${workdir}/link"
+  install -m 4755 /usr/bin/true "${workdir}/target/setuid"
+  nosu-audit "${workdir}/link" >"${workdir}/symlink.log" 2>&1 || status=$?
+  rm -- "${workdir}/target/setuid"
+
+  if ((status != 0)) && grep -qF "${workdir}/link/setuid" "${workdir}/symlink.log"; then
+    pass 'the audit follows a symlinked path'
+  else
+    fail "the audit missed a symlinked path (status ${status})"
+  fi
+}
+
 # tests/vm/convert.sh moved /home to its own filesystem before the conversion.
 check_home_filesystem() {
   local source
@@ -257,6 +273,7 @@ main() {
   check_authentication
   check_podman
   check_nested_audit
+  check_symlink_audit
   check_audit
   check_reinstall
 

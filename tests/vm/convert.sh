@@ -13,6 +13,7 @@ readonly PASSWORD_FILE="/home/${ADMIN}/admin-password"
 readonly HOME_IMAGE='/var/lib/nosu-home.img'
 readonly NESTED='/usr/local/lib/nosu-nested'
 readonly NOAUTO='/mnt/nosu-noauto'
+readonly OPT_TARGET='/var/lib/nosu-opt'
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly repo
@@ -44,11 +45,11 @@ expect_refusal() {
   fi
 }
 
-# Adds a mounted and an unmounted fstab entry, both without nosuid.
+# Adds a mounted and an unmounted fstab entry, both without nosuid and with a trailing slash.
 add_filesystems() {
   mkdir "${NOAUTO}"
-  printf 'nosu-srv /srv tmpfs size=16m 0 0\n' >>/etc/fstab
-  printf 'nosu-noauto %s tmpfs noauto,size=16m 0 0\n' "${NOAUTO}" >>/etc/fstab
+  printf 'nosu-srv /srv/ tmpfs size=16m 0 0\n' >>/etc/fstab
+  printf 'nosu-noauto %s/ tmpfs noauto,size=16m 0 0\n' "${NOAUTO}" >>/etc/fstab
   mount /srv
 }
 
@@ -116,7 +117,16 @@ main() {
   mount -t tmpfs -o nosuid tmpfs "${NESTED}"
   install -m 4755 /usr/bin/true "${NESTED}/setuid"
 
+  # A setuid file below an audited path that is a symlink.
+  mv /opt "${OPT_TARGET}"
+  ln -s "${OPT_TARGET}" /opt
+  install -m 4755 /usr/bin/true /opt/nosu-setuid
+
   convert
+  if [[ -u ${OPT_TARGET}/nosu-setuid ]]; then
+    printf 'conversion skipped a symlinked path\n' >&2
+    return 1
+  fi
   if [[ -u ${NESTED}/setuid ]]; then
     printf 'conversion skipped a nested filesystem\n' >&2
     return 1
@@ -129,6 +139,9 @@ main() {
   fi
   umount "${NESTED}"
   rmdir "${NESTED}"
+  dpkg-statoverride --remove /opt/nosu-setuid
+  rm /opt/nosu-setuid /opt
+  mv "${OPT_TARGET}" /opt
 
   if ! findmnt --noheadings --output OPTIONS --mountpoint /usr | awk '"," $0 "," ~ ",nosuid," { exit 1 }' ||
     ! grep -qx '/usr /usr none bind 0 0' /etc/fstab; then
@@ -139,8 +152,9 @@ main() {
   sed -i '\|^/usr /usr |d' /etc/fstab
   umount --lazy /usr
 
-  if ! grep -Eq "^nosu-noauto ${NOAUTO} tmpfs [^ ]*nosuid" /etc/fstab || findmnt --mountpoint "${NOAUTO}"; then
-    printf 'the noauto entry was not edited, or was mounted\n' >&2
+  if (($(grep -c '^nosu-noauto ' /etc/fstab) != 1 || $(grep -c '^nosu-srv ' /etc/fstab) != 1)) ||
+    ! grep -Eq "^nosu-noauto ${NOAUTO}/ tmpfs [^ ]*nosuid" /etc/fstab || findmnt --mountpoint "${NOAUTO}"; then
+    printf 'a trailing-slash entry was duplicated or not edited, or the noauto one was mounted\n' >&2
     return 1
   fi
 

@@ -72,6 +72,7 @@
       loop_control:
         label: "{{ item.item }}"
 
+    # The last field is the target as written, which the mount module needs to find the entry.
     - name: Read the fstab entries
       ansible.builtin.command:
         argv:
@@ -79,7 +80,7 @@
           - >-
             $1 !~ /^#/ && NF >= 4 && $3 != "swap" && $3 != "autofs" {
             target = $2; sub("/+$", "", target);
-            if (target ~ "^/" && target != "/usr" && target !~ "^/snap/") print $1, target, $3, $4, $5 + 0, $6 + 0 }
+            if (target ~ "^/" && target != "/usr" && target !~ "^/snap/") print $1, target, $3, $4, $5 + 0, $6 + 0, $2 }
           - /etc/fstab
       register: nosu_fstab
       changed_when: false
@@ -284,7 +285,7 @@
 
     - name: Find setuid and setgid files
       ansible.builtin.command:
-        argv: "{{ ['find'] + nosu_setid_paths + ['-type', 'f', '-perm', '/6000', '-printf', '%m %u %g %p\\n'] }}"
+        argv: "{{ ['find', '-H'] + nosu_setid_paths + ['-type', 'f', '-perm', '/6000', '-printf', '%m %u %g %p\\n'] }}"
       register: nosu_setid
       changed_when: false
       check_mode: false
@@ -356,7 +357,7 @@
     - name: Add nosuid to every fstab entry
       ansible.posix.mount:
         src: "{{ item.split()[0] }}"
-        path: "{{ item.split()[1] }}"
+        path: "{{ item.split()[6] }}"
         fstype: "{{ item.split()[2] }}"
         opts: "{{ (item.split()[3].split(',') | reject('equalto', 'suid') | list + ['nosuid']) | unique | join(',') }}"
         dump: "{{ item.split()[4] }}"
