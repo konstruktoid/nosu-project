@@ -19,12 +19,16 @@
         capability: cap_setuid=ep
       - path: /usr/bin/newgidmap
         capability: cap_setgid=ep
-    nosu_fstab_mounts:
-      - /boot
-      - /boot/efi
+    # Directories that are bind mounted with nosuid when fstab has no entry for them.
     nosu_bind_mounts:
       - /home
       - /var/tmp
+    # Lists mount points lacking nosuid; / and /snap need it off for file capabilities.
+    nosu_suid_mounts_argv:
+      - awk
+      - >-
+        $2 != "/" && $2 !~ "^/snap/" && $3 != "autofs" && $3 != "nsfs" && "," $4 "," !~ ",nosuid," { print $2 }
+      - /proc/self/mounts
 
   pre_tasks:
     - name: Validate the administrator variables
@@ -59,44 +63,45 @@
       loop_control:
         label: "{{ item.item }}"
 
-    - name: Read the fstab entries that need nosuid
+    - name: Read the fstab entries
       ansible.builtin.command:
         argv:
           - awk
-          - -v
-          - "target={{ item }}"
-          - '$1 !~ /^#/ && $2 == target { print $1, $3, $4, $5 + 0, $6 + 0 }'
+          - >-
+            $1 !~ /^#/ && NF >= 4 && $3 != "swap" && $3 != "autofs" {
+            target = $2; sub("/+$", "", target);
+            if (target ~ "^/" && target !~ "^/snap/") print $1, target, $3, $4, $5 + 0, $6 + 0 }
           - /etc/fstab
-      loop: "{{ nosu_fstab_mounts + nosu_bind_mounts }}"
       register: nosu_fstab
       changed_when: false
       check_mode: false
 
-    - name: Check which of those directories are mount points
+    - name: Read the mount points
       ansible.builtin.command:
         argv:
-          - findmnt
-          - --mountpoint
-          - "{{ item.item }}"
-      loop: "{{ nosu_fstab.results }}"
-      loop_control:
-        label: "{{ item.item }}"
+          - awk
+          - $3 != "autofs" { print $2 }
+          - /proc/self/mounts
       register: nosu_mounted
       changed_when: false
       check_mode: false
-      # Exit status 1 means the directory is not a mount point.
-      failed_when: nosu_mounted.rc not in [0, 1]
 
-    # A bind entry would take over from whatever else mounts the directory.
-    - name: Require an fstab entry for every directory that is already mounted
+    - name: Find mounts without nosuid
+      ansible.builtin.command:
+        argv: "{{ nosu_suid_mounts_argv }}"
+      register: nosu_suid_mounts
+      changed_when: false
+      check_mode: false
+
+    # Without an entry nosuid cannot persist, and a bind entry would take over the directory.
+    - name: Require an fstab entry for the mounts that will change
       ansible.builtin.assert:
         that:
-          - item.rc == 1 or item.item.stdout | length > 0
-        fail_msg: "{{ item.item.item }} is mounted but has no fstab entry."
+          - item in nosu_fstab.stdout_lines | map('split') | map(attribute=1) | list
+        fail_msg: "{{ item }} is mounted but has no fstab entry."
         quiet: true
-      loop: "{{ nosu_mounted.results }}"
-      loop_control:
-        label: "{{ item.item.item }}"
+      loop: >-
+        {{ (nosu_suid_mounts.stdout_lines + (nosu_bind_mounts | intersect(nosu_mounted.stdout_lines))) | unique }}
 
   tasks:
     - name: Create the administrator group
@@ -282,33 +287,45 @@
         content: |
           DPkg::Post-Invoke { "/usr/local/sbin/nosu-audit {{ nosu_setid_paths | join(' ') }}"; };
 
-    - name: Mount the existing filesystems with nosuid
+    # Entries that are not mounted are only edited, so noauto and absent devices stay unmounted.
+    - name: Add nosuid to every fstab entry
       ansible.posix.mount:
-        path: "{{ item.item }}"
-        src: "{{ item.stdout.split()[0] }}"
-        fstype: "{{ item.stdout.split()[1] }}"
-        opts: "{{ (item.stdout.split()[2].split(',') | reject('equalto', 'suid') | list + ['nosuid']) | unique | join(',') }}"
-        dump: "{{ item.stdout.split()[3] }}"
-        passno: "{{ item.stdout.split()[4] }}"
-        state: mounted
-      loop: "{{ nosu_fstab.results }}"
+        src: "{{ item.split()[0] }}"
+        path: "{{ item.split()[1] }}"
+        fstype: "{{ item.split()[2] }}"
+        opts: "{{ (item.split()[3].split(',') | reject('equalto', 'suid') | list + ['nosuid']) | unique | join(',') }}"
+        dump: "{{ item.split()[4] }}"
+        passno: "{{ item.split()[5] }}"
+        state: "{{ 'mounted' if item.split()[1] in nosu_mounted.stdout_lines else 'present' }}"
+      loop: "{{ nosu_fstab.stdout_lines }}"
       loop_control:
-        label: "{{ item.item }}"
-      when: item.stdout | length > 0
+        label: "{{ item.split()[1] }}"
 
     - name: Bind mount directories without their own filesystem with nosuid
       ansible.posix.mount:
-        path: "{{ item.item }}"
-        src: "{{ item.item }}"
+        path: "{{ item }}"
+        src: "{{ item }}"
         fstype: none
         opts: bind,nosuid
         state: mounted
-      loop: "{{ nosu_fstab.results }}"
-      loop_control:
-        label: "{{ item.item }}"
-      when:
-        - item.item in nosu_bind_mounts
-        - item.stdout | length == 0
+      loop: "{{ nosu_bind_mounts }}"
+      when: item not in nosu_fstab.stdout_lines | map('split') | map(attribute=1) | list
+
+  post_tasks:
+    - name: Find mounts that still lack nosuid
+      ansible.builtin.command:
+        argv: "{{ nosu_suid_mounts_argv }}"
+      register: nosu_remaining
+      changed_when: false
+      check_mode: false
+
+    - name: Verify that every mount has nosuid
+      ansible.builtin.assert:
+        that:
+          - nosu_remaining.stdout_lines | length == 0
+        fail_msg: "Mounted without nosuid: {{ nosu_remaining.stdout_lines | join(', ') }}"
+        quiet: true
+      when: not ansible_check_mode
 
   handlers:
     - name: Update GRUB

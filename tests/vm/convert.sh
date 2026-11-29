@@ -12,6 +12,7 @@ readonly ADMIN='nosu'
 readonly PASSWORD_FILE="/home/${ADMIN}/admin-password"
 readonly HOME_IMAGE='/var/lib/nosu-home.img'
 readonly NESTED='/usr/local/lib/nosu-nested'
+readonly NOAUTO='/mnt/nosu-noauto'
 
 repo="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)"
 readonly repo
@@ -32,12 +33,31 @@ separate_home() {
   mount /home
 }
 
+# Runs the conversion, which must fail with the given message.
+expect_refusal() {
+  local output
+
+  if output="$(convert)" || ! grep -qF "$1" <<<"${output}"; then
+    printf 'conversion did not fail with "%s":\n%s\n' "$1" "${output}" >&2
+    return 1
+  fi
+}
+
+# Adds a mounted and an unmounted fstab entry, both without nosuid.
+add_filesystems() {
+  mkdir "${NOAUTO}"
+  printf 'nosu-srv /srv tmpfs size=16m 0 0\n' >>/etc/fstab
+  printf 'nosu-noauto %s tmpfs noauto,size=16m 0 0\n' "${NOAUTO}" >>/etc/fstab
+  mount /srv
+}
+
 main() {
-  local first second password
+  local second password
 
   apt-get update -qq
   apt-get install -qq --assume-yes ansible >/dev/null
   separate_home
+  add_filesystems
 
   # The playbook must stop before changing anything while the administrator has no password.
   if convert; then
@@ -51,17 +71,24 @@ main() {
   printf '%s\n' "${password}" >"${PASSWORD_FILE}"
   printf '%s:%s\n' "${ADMIN}" "${password}" | chpasswd
 
-  # A mount without an fstab entry must also stop the playbook.
-  mount -t tmpfs tmpfs /var/tmp
-  if first="$(convert)" || ! grep -qF '/var/tmp is mounted but has no fstab entry' <<<"${first}"; then
-    printf 'conversion did not refuse a mount without an fstab entry:\n%s\n' "${first}" >&2
-    return 1
-  fi
+  # Mounts without an fstab entry must stop the playbook: any lacking nosuid, and any on /var/tmp.
+  mount -t tmpfs tmpfs /media
+  expect_refusal '/media is mounted but has no fstab entry'
+  umount /media
+  mount -t tmpfs -o nosuid tmpfs /var/tmp
+  expect_refusal '/var/tmp is mounted but has no fstab entry'
   umount /var/tmp
+
+  # The final verification must catch a live mount that differs from its fstab entry.
+  mount -t tmpfs tmpfs /media
+  printf 'nosu-media /media tmpfs nosuid 0 0\n' >>/etc/fstab
+  expect_refusal 'Mounted without nosuid: /media'
+  umount /media
+  sed -i '/^nosu-media /d' /etc/fstab
 
   # A setuid file on a filesystem mounted below /usr.
   mkdir "${NESTED}"
-  mount -t tmpfs tmpfs "${NESTED}"
+  mount -t tmpfs -o nosuid tmpfs "${NESTED}"
   install -m 4755 /usr/bin/true "${NESTED}/setuid"
 
   convert
@@ -77,6 +104,11 @@ main() {
   fi
   umount "${NESTED}"
   rmdir "${NESTED}"
+
+  if ! grep -Eq "^nosu-noauto ${NOAUTO} tmpfs [^ ]*nosuid" /etc/fstab || findmnt --mountpoint "${NOAUTO}"; then
+    printf 'the noauto entry was not edited, or was mounted\n' >&2
+    return 1
+  fi
 
   ansible-playbook -i 'localhost,' -c local "${repo}/ansible/playbook.yml"
 

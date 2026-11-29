@@ -84,7 +84,7 @@ check_mounts() {
   found="$(awk '$1 != "/" && $1 !~ "^/snap/" && $2 != "autofs" && "," $3 "," !~ ",nosuid,"' <<<"${mounts}")"
   expect_empty 'every mount except /, /snap and autofs is nosuid' "${found}"
 
-  for target in /boot /boot/efi /home /var/tmp; do
+  for target in /boot /boot/efi /home /srv /var/tmp; do
     if findmnt --mountpoint "${target}" >/dev/null; then
       pass "${target} is a mount point"
     else
