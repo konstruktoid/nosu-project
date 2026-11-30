@@ -280,7 +280,7 @@ main() {
   wait_for_vm
 
   if [[ -n ${AFTER_REBOOT} ]]; then
-    mapfile -t later <<<"${AFTER_REBOOT}"
+    mapfile -t later < <(printf '%s' "${AFTER_REBOOT}")
     boot_id="$(guest -n cat "${BOOT_ID}")"
   fi
   guest "${command[@]}" || status=$?

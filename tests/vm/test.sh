@@ -22,8 +22,9 @@ run_scenario() {
   printf '== %s\n' "$1"
   case "$1" in
     default)
+      # The trailing newline checks that run.sh does not wait for a reboot nobody scheduled.
       tar -C "${repo}" -c ansible tests/vm |
-        VM_AFTER_REBOOT="${CHECKS} $1" "${repo}/tests/vm/run.sh" "${UNPACK} && ${convert}"
+        VM_AFTER_REBOOT="${CHECKS} $1"$'\n' "${repo}/tests/vm/run.sh" "${UNPACK} && ${convert}"
       ;;
     separate-usr)
       tar -C "${repo}" -c ansible tests/vm |
