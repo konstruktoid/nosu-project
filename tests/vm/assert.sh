@@ -178,6 +178,19 @@ check_podman() {
   fi
 }
 
+# Any status passes: the page is gone after the reboot, so nginx answers 403 on the URL given in README.md.
+check_published_port() {
+  local status
+
+  status="$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 10 \
+    --retry 5 --retry-delay 2 --retry-all-errors http://127.0.0.1:8080)" || true
+  if [[ ${status} == [1-5][0-9][0-9] ]]; then
+    pass 'the web server answers on the published port'
+  else
+    fail "no HTTP response on the published port (status ${status})"
+  fi
+}
+
 # The audit must also search filesystems mounted below the directories it is given.
 check_nested_audit() {
   local status=0
@@ -328,6 +341,7 @@ main() {
   check_sudo
   check_authentication
   check_podman
+  check_published_port
   check_nested_audit
   check_symlink_audit
   check_audit

@@ -121,4 +121,4 @@
 
         - name: Inform about the secret
           ansible.builtin.debug:
-            msg: "Run curl http://localhost:8080 to see the secret"
+            msg: "Run curl http://127.0.0.1:8080 to see the secret"

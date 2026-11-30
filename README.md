@@ -60,6 +60,7 @@ playbook stops before changing anything otherwise.
 From a checkout of this repository on the server:
 
 ```sh
+sudo apt-get update
 sudo apt-get install ansible
 sudo ansible-playbook -i 'localhost,' -c local \
   -e '{"nosu_admin_users": ["alice"]}' ansible/convert.yml
@@ -93,7 +94,7 @@ On a converted server:
 ```sh
 run0 ansible-playbook -i 'localhost,' -c local ansible/playbook.yml
 run0 --user=container-nginx systemctl --user status nginx
-curl -s http://localhost:8080
+curl -s http://127.0.0.1:8080
 run0 --user=container-nginx podman logs nginx
 ```
 
