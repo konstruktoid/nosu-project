@@ -1,0 +1,400 @@
+---
+# Converts a stock Ubuntu 26.04 server to NoSU. Run it as root on the host being converted:
+# ansible-playbook -i 'localhost,' -c local -e '{"nosu_admin_users": ["alice"]}' ansible/convert.yml
+- name: Convert Ubuntu to NoSU
+  hosts: localhost
+  become: true
+  become_method: community.general.run0
+  vars:
+    ansible_python_interpreter: /usr/bin/python3
+    # Group that polkit treats as administrators.
+    nosu_admin_group: wheel
+    # Existing users with a password who are added to that group.
+    nosu_admin_users: []
+    nosu_setid_paths:
+      - /usr
+      - /opt
+    nosu_idmap_helpers:
+      - path: /usr/bin/newuidmap
+        capability: cap_setuid=ep
+      - path: /usr/bin/newgidmap
+        capability: cap_setgid=ep
+    # Directories that are bind mounted with nosuid when fstab has no entry for them.
+    nosu_bind_mounts:
+      - /home
+      - /var/tmp
+    # Lists mount points lacking nosuid; /, /usr and /snap need it off for file capabilities.
+    nosu_suid_mounts_argv:
+      - awk
+      - >-
+        $2 != "/" && $2 != "/usr" && $2 !~ "^/snap/" && $3 != "autofs" && $3 != "nsfs" && "," $4 "," !~ ",nosuid," { print $2 }
+      - /proc/self/mounts
+
+  pre_tasks:
+    - name: Validate the administrator variables
+      ansible.builtin.assert:
+        that:
+          - nosu_admin_group is match('^[a-z_][a-z0-9_-]*$')
+          - nosu_admin_users | type_debug == 'list'
+          - nosu_admin_users | length > 0
+          - "'root' not in nosu_admin_users"
+        fail_msg: Set nosu_admin_users to at least one existing non-root user.
+
+    # The paths are written unquoted into the apt audit hook.
+    - name: Validate the audited paths
+      ansible.builtin.assert:
+        that:
+          - nosu_setid_paths | type_debug == 'list'
+          - nosu_setid_paths | length > 0
+          - nosu_setid_paths | reject('match', '^/[A-Za-z0-9._/+-]*$') | list | length == 0
+        fail_msg: nosu_setid_paths must be absolute paths without spaces or shell characters.
+
+    # passwd --status reports P for a usable password and never prints the hash.
+    - name: Read the administrator password status
+      ansible.builtin.command:
+        argv:
+          - passwd
+          - --status
+          - "{{ item }}"
+      loop: "{{ nosu_admin_users }}"
+      register: nosu_password
+      changed_when: false
+      check_mode: false
+
+    # The root account is locked, so without this check removing sudo can leave no way to become root.
+    - name: Require a usable password for every administrator
+      ansible.builtin.assert:
+        that:
+          - item.stdout.split()[1] == 'P'
+        fail_msg: "{{ item.item }} has no usable password."
+        quiet: true
+      loop: "{{ nosu_password.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    # The last field is the target as written, which the mount module needs to find the entry.
+    - name: Read the fstab entries
+      ansible.builtin.command:
+        argv:
+          - awk
+          - >-
+            $1 !~ /^#/ && NF >= 4 && $3 != "swap" && $3 != "autofs" {
+            target = $2; sub("/+$", "", target);
+            if (target ~ "^/" && target != "/usr" && target !~ "^/snap/") print $1, target, $3, $4, $5 + 0, $6 + 0, $2 }
+          - /etc/fstab
+      register: nosu_fstab
+      changed_when: false
+      check_mode: false
+
+    # fstab writes spaces as \040, which ansible.posix.mount would treat as part of the name.
+    - name: Refuse escaped fstab fields
+      ansible.builtin.assert:
+        that:
+          - >-
+            '\\' not in item
+        fail_msg: "{{ item.split()[1] }} has an escaped fstab field."
+        quiet: true
+      loop: "{{ nosu_fstab.stdout_lines }}"
+      loop_control:
+        label: "{{ item.split()[1] }}"
+
+    # A nosuid /usr ignores the file capabilities of the ID mapping helpers.
+    - name: Find nosuid on /usr
+      ansible.builtin.command:
+        argv:
+          - awk
+          - >-
+            $1 !~ /^#/ && $2 ~ "^/usr/*$" && "," $4 "," ~ ",nosuid," { print FILENAME }
+          - /etc/fstab
+          - /proc/self/mounts
+      register: nosu_usr
+      changed_when: false
+      check_mode: false
+
+    - name: Refuse a nosuid /usr
+      ansible.builtin.assert:
+        that:
+          - nosu_usr.stdout == ''
+        fail_msg: "/usr has nosuid in {{ nosu_usr.stdout_lines | unique | join(' and ') }}."
+        quiet: true
+
+    - name: Read the mount points
+      ansible.builtin.command:
+        argv:
+          - awk
+          - $3 != "autofs" { print $2 }
+          - /proc/self/mounts
+      register: nosu_mounted
+      changed_when: false
+      check_mode: false
+
+    - name: Find mounts without nosuid
+      ansible.builtin.command:
+        argv: "{{ nosu_suid_mounts_argv }}"
+      register: nosu_suid_mounts
+      changed_when: false
+      check_mode: false
+
+    # Without an entry nosuid cannot persist, and a bind entry would take over the directory.
+    - name: Require an fstab entry for the mounts that will change
+      ansible.builtin.assert:
+        that:
+          - item in nosu_fstab.stdout_lines | map('split') | map(attribute=1) | list
+        fail_msg: "{{ item }} is mounted but has no fstab entry."
+        quiet: true
+      loop: >-
+        {{ (nosu_suid_mounts.stdout_lines + (nosu_bind_mounts | intersect(nosu_mounted.stdout_lines))) | unique }}
+
+    # Bind mounting a directory onto itself hides every filesystem already mounted below it.
+    - name: Find mounts below the directories to bind mount
+      ansible.builtin.command:
+        argv:
+          - awk
+          - -v
+          - "dir={{ item }}/"
+          - index($2, dir) == 1 { print $2 }
+          - /proc/self/mounts
+      loop: "{{ nosu_bind_mounts | difference(nosu_fstab.stdout_lines | map('split') | map(attribute=1)) }}"
+      register: nosu_below
+      changed_when: false
+      check_mode: false
+
+    - name: Require that nothing is mounted below them
+      ansible.builtin.assert:
+        that:
+          - item.stdout == ''
+        fail_msg: "{{ item.stdout_lines | join(', ') }} is mounted below {{ item.item }}."
+        quiet: true
+      loop: "{{ nosu_below.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+  tasks:
+    - name: Create the administrator group
+      ansible.builtin.group:
+        name: "{{ nosu_admin_group }}"
+        system: true
+
+    - name: Add the administrators to the group
+      ansible.builtin.user:
+        name: "{{ item }}"
+        groups: "{{ nosu_admin_group }}"
+        append: true
+      loop: "{{ nosu_admin_users }}"
+
+    - name: Install the polkit administrator rule
+      ansible.builtin.copy:
+        dest: /etc/polkit-1/rules.d/40-nosu.rules
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          polkit.addAdminRule(function(action, subject) {
+            return ["unix-group:{{ nosu_admin_group }}"];
+          });
+
+          polkit.addRule(function(action, subject) {
+            if (action.id == "org.freedesktop.systemd1.manage-units" &&
+                subject.isInGroup("{{ nosu_admin_group }}")) {
+              return polkit.Result.AUTH_ADMIN_KEEP;
+            }
+          });
+
+    - name: Remove the earlier rule that skipped authentication
+      ansible.builtin.file:
+        path: /etc/polkit-1/rules.d/60-run0-user-auth.rules
+        state: absent
+
+    - name: Install AppArmor, auditd and the ID mapping helpers
+      ansible.builtin.apt:
+        name:
+          - apparmor
+          - apparmor-profiles
+          - apparmor-utils
+          - auditd
+          - gnupg2
+          - libcap2-bin
+          - uidmap
+        install_recommends: false
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Enable AppArmor on the kernel command line
+      ansible.builtin.copy:
+        dest: /etc/default/grub.d/99-hardening-apparmor.cfg
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX apparmor=1 security=apparmor"
+      notify: Update GRUB
+
+    - name: Configure the AppArmor policy cache
+      ansible.builtin.blockinfile:
+        path: /etc/apparmor/parser.conf
+        marker: "# {mark}APPARMOR-CACHE"
+        marker_begin: ""
+        marker_end: END-
+        block: |
+          write-cache
+          cache-loc /etc/apparmor/earlypolicy/
+          Optimize=compress-fast
+
+    - name: Enable AppArmor and auditd
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - apparmor
+        - auditd
+
+    - name: Pin sudo so it cannot be installed again
+      ansible.builtin.copy:
+        dest: /etc/apt/preferences.d/run0-no-sudo
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          Package: sudo
+          Pin: release *
+          Pin-Priority: -10
+
+          Package: sudo-*
+          Pin: release *
+          Pin-Priority: -10
+
+          Package: *-sudo
+          Pin: release *
+          Pin-Priority: -10
+
+    - name: Purge sudo and sudo-rs
+      ansible.builtin.apt:
+        name:
+          - sudo
+          - sudo-rs
+        state: absent
+        purge: true
+      environment:
+        SUDO_FORCE_REMOVE: "yes"
+
+    - name: Remove the sudoers drop-in directory
+      ansible.builtin.file:
+        path: /etc/sudoers.d
+        state: absent
+
+    - name: Find setuid and setgid files
+      ansible.builtin.command:
+        argv: "{{ ['find', '-H'] + nosu_setid_paths + ['-type', 'f', '-perm', '/6000', '-printf', '%m %u %g %p\\n'] }}"
+      register: nosu_setid
+      changed_when: false
+      check_mode: false
+
+    - name: Drop stale dpkg overrides for those files
+      ansible.builtin.command:
+        argv:
+          - dpkg-statoverride
+          - --remove
+          - "{{ item.split(' ', 3)[3] }}"
+      loop: "{{ nosu_setid.stdout_lines }}"
+      register: nosu_override
+      changed_when: nosu_override.rc == 0
+      # Exit status 2 means there was no override to remove.
+      failed_when: nosu_override.rc not in [0, 2]
+
+    - name: Remove the setuid and setgid bits persistently
+      ansible.builtin.command:
+        argv:
+          - dpkg-statoverride
+          - --update
+          - --add
+          - "{{ item.split(' ', 3)[1] }}"
+          - "{{ item.split(' ', 3)[2] }}"
+          # The last three octal digits are the mode without the special bits.
+          - "0{{ item.split(' ', 3)[0][-3:] }}"
+          - "{{ item.split(' ', 3)[3] }}"
+      loop: "{{ nosu_setid.stdout_lines }}"
+      changed_when: true
+
+    - name: Give the ID mapping helpers file capabilities
+      community.general.capabilities:
+        path: "{{ item.path }}"
+        capability: "{{ item.capability }}"
+        state: present
+      loop: "{{ nosu_idmap_helpers }}"
+
+    # Package upgrades replace the files and drop their capabilities.
+    - name: Restore the capabilities after every dpkg run
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/90-nosu-capabilities
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          {% for helper in nosu_idmap_helpers %}
+          DPkg::Post-Invoke { "if [ -x {{ helper.path }} ]; then setcap {{ helper.capability }} {{ helper.path }}; fi"; };
+          {% endfor %}
+
+    - name: Install the setuid and setgid audit
+      ansible.builtin.copy:
+        src: nosu-audit.sh
+        dest: /usr/local/sbin/nosu-audit
+        owner: root
+        group: root
+        mode: "0755"
+
+    # apt exits non-zero when the audit fails, after the packages are already installed.
+    - name: Audit for setuid and setgid files after every dpkg run
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/91-nosu-audit
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          DPkg::Post-Invoke { "/usr/local/sbin/nosu-audit {{ nosu_setid_paths | join(' ') }}"; };
+
+    # Entries that are not mounted are only edited, so noauto and absent devices stay unmounted.
+    - name: Add nosuid to every fstab entry
+      ansible.posix.mount:
+        src: "{{ item.split()[0] }}"
+        path: "{{ item.split()[6] }}"
+        fstype: "{{ item.split()[2] }}"
+        opts: "{{ (item.split()[3].split(',') | reject('equalto', 'suid') | list + ['nosuid']) | unique | join(',') }}"
+        dump: "{{ item.split()[4] }}"
+        passno: "{{ item.split()[5] }}"
+        state: "{{ 'mounted' if item.split()[1] in nosu_mounted.stdout_lines else 'present' }}"
+      loop: "{{ nosu_fstab.stdout_lines }}"
+      loop_control:
+        label: "{{ item.split()[1] }}"
+
+    - name: Bind mount directories without their own filesystem with nosuid
+      ansible.posix.mount:
+        path: "{{ item }}"
+        src: "{{ item }}"
+        fstype: none
+        opts: bind,nosuid
+        state: mounted
+      loop: "{{ nosu_bind_mounts }}"
+      when: item not in nosu_fstab.stdout_lines | map('split') | map(attribute=1) | list
+
+  post_tasks:
+    - name: Find mounts that still lack nosuid
+      ansible.builtin.command:
+        argv: "{{ nosu_suid_mounts_argv }}"
+      register: nosu_remaining
+      changed_when: false
+      check_mode: false
+
+    - name: Verify that every mount has nosuid
+      ansible.builtin.assert:
+        that:
+          - nosu_remaining.stdout_lines | length == 0
+        fail_msg: "Mounted without nosuid: {{ nosu_remaining.stdout_lines | join(', ') }}"
+        quiet: true
+      when: not ansible_check_mode
+
+  handlers:
+    - name: Update GRUB
+      ansible.builtin.command:
+        cmd: update-grub
+      changed_when: true

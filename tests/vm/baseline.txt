@@ -1,0 +1,69 @@
+## release
+ID=ubuntu
+VERSION_ID="26.04"
+
+## setuid and setgid files (mode owner path package)
+2755 root:shadow /usr/bin/chage passwd
+4755 root:root /usr/bin/chfn passwd
+4755 root:root /usr/bin/chsh passwd
+2755 root:crontab /usr/bin/crontab cron
+2755 root:shadow /usr/bin/expiry passwd
+4755 root:root /usr/bin/fusermount3 fuse3
+4755 root:root /usr/bin/gpasswd passwd
+4755 root:root /usr/bin/mount mount
+4755 root:root /usr/bin/newgrp util-linux-extra
+4755 root:root /usr/bin/ntfs-3g ntfs-3g
+4755 root:root /usr/bin/passwd passwd
+2755 root:_ssh /usr/bin/ssh-agent openssh-client
+4755 root:root /usr/bin/su util-linux
+4755 root:root /usr/bin/sudo.ws sudo
+4755 root:root /usr/bin/umount mount
+4755 root:root /usr/lib/cargo/bin/su sudo-rs
+4755 root:root /usr/lib/cargo/bin/sudo sudo-rs
+4754 root:messagebus /usr/lib/dbus-1.0/dbus-daemon-launch-helper dbus
+4755 root:root /usr/lib/openssh/ssh-keysign openssh-client
+2755 root:shadow /usr/sbin/pam_extrausers_chkpwd libpam-modules-bin
+2755 root:shadow /usr/sbin/unix_chkpwd libpam-modules-bin
+
+## file capabilities
+/usr/bin/mtr-packet cap_net_raw=ep
+/usr/bin/ping cap_net_raw=ep
+/usr/lib/snapd/snap-confine cap_chown,cap_dac_override,cap_dac_read_search,cap_fowner,cap_setgid,cap_setuid,cap_sys_chroot,cap_sys_ptrace,cap_sys_admin,cap_sys_resource=p
+/usr/lib/x86_64-linux-gnu/gstreamer1.0/gstreamer-1.0/gst-ptp-helper cap_net_bind_service,cap_net_admin,cap_sys_nice=ep
+
+## snap-confine
+755 root:root /usr/lib/snapd/snap-confine
+/usr/lib/snapd/snap-confine cap_chown,cap_dac_override,cap_dac_read_search,cap_fowner,cap_setgid,cap_setuid,cap_sys_chroot,cap_sys_ptrace,cap_sys_admin,cap_sys_resource=p
+
+## mounts (target fstype options)
+/ ext4 rw,relatime,discard,errors=remount-ro,commit=30
+/boot ext4 rw,relatime
+/boot/efi vfat rw,relatime,fmask=0077,dmask=0077,codepage=437,iocharset=iso8859-1,shortname=mixed,errors=remount-ro
+/dev devtmpfs rw,nosuid,size=N,nr_inodes=N,mode=755,inode64
+/dev/hugepages hugetlbfs rw,nosuid,nodev,relatime,pagesize=2M
+/dev/mqueue mqueue rw,nosuid,nodev,noexec,relatime
+/dev/pts devpts rw,nosuid,noexec,relatime,gid=5,mode=600,ptmxmode=000
+/dev/shm tmpfs rw,nosuid,nodev,inode64,usrquota
+/proc proc rw,nosuid,nodev,noexec,relatime
+/proc/sys/fs/binfmt_misc autofs rw,relatime,fd=N,pgrp=N,timeout=0,minproto=5,maxproto=5,direct,pipe_ino=N
+/proc/sys/fs/binfmt_misc binfmt_misc rw,nosuid,nodev,noexec,relatime
+/run tmpfs rw,nosuid,nodev,size=N,nr_inodes=N,mode=755,inode64
+/run/credentials/getty@tty1.service tmpfs ro,nosuid,nodev,noexec,relatime,nosymfollow,size=N,nr_inodes=N,mode=700,inode64,noswap
+/run/credentials/serial-getty@ttyS0.service tmpfs ro,nosuid,nodev,noexec,relatime,nosymfollow,size=N,nr_inodes=N,mode=700,inode64,noswap
+/run/credentials/systemd-journald.service tmpfs ro,nosuid,nodev,noexec,relatime,nosymfollow,size=N,nr_inodes=N,mode=700,inode64,noswap
+/run/credentials/systemd-networkd.service tmpfs ro,nosuid,nodev,noexec,relatime,nosymfollow,size=N,nr_inodes=N,mode=700,inode64,noswap
+/run/credentials/systemd-resolved.service tmpfs ro,nosuid,nodev,noexec,relatime,nosymfollow,size=N,nr_inodes=N,mode=700,inode64,noswap
+/run/user/UID tmpfs rw,nosuid,nodev,relatime,size=N,nr_inodes=N,mode=700,uid=N,gid=N,inode64
+/sys sysfs rw,nosuid,nodev,noexec,relatime
+/sys/fs/bpf bpf rw,nosuid,nodev,noexec,relatime,mode=700
+/sys/fs/cgroup cgroup2 rw,nosuid,nodev,noexec,relatime,nsdelegate,memory_recursiveprot,memory_hugetlb_accounting
+/sys/fs/fuse/connections fusectl rw,nosuid,nodev,noexec,relatime
+/sys/fs/pstore pstore rw,nosuid,nodev,noexec,relatime
+/sys/kernel/config configfs rw,nosuid,nodev,noexec,relatime
+/sys/kernel/debug debugfs rw,nosuid,nodev,noexec,relatime
+/sys/kernel/security securityfs rw,nosuid,nodev,noexec,relatime
+/sys/kernel/tracing tracefs rw,nosuid,nodev,noexec,relatime
+/tmp tmpfs rw,nosuid,nodev,size=N,nr_inodes=N,inode64,usrquota
+
+## snaps
+

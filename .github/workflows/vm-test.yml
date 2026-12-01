@@ -1,0 +1,50 @@
+---
+name: VM test
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  vm-test:
+    name: Convert, reboot and check a VM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install qemu and the image tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --assume-yes cloud-image-utils qemu-system-x86 qemu-utils ubuntu-keyring
+
+      # Only the runner user gets access; group membership would not apply to this session.
+      - name: Give the runner access to /dev/kvm
+        shell: bash
+        run: |
+          printf 'KERNEL=="kvm", OWNER="%s", GROUP="kvm", MODE="0660", OPTIONS+="static_node=kvm"\n' \
+            "$(id -un)" | sudo tee /etc/udev/rules.d/99-kvm.rules >/dev/null
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          if [ ! -r /dev/kvm ] || [ ! -w /dev/kvm ]; then
+            echo "::error::/dev/kvm is not accessible"
+            exit 1
+          fi
+
+      - name: Run the VM test
+        run: tests/vm/test.sh

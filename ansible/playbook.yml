@@ -37,9 +37,6 @@
           ansible.builtin.command:
             cmd: loginctl enable-linger {{ container_user }}
             creates: /var/lib/systemd/linger/{{ container_user }}
-          register: enable_lingering
-          changed_when: enable_lingering.rc != 0
-          failed_when: enable_lingering.rc != 0
 
     - name: Podman quadlet
       become: true
@@ -124,4 +121,4 @@
 
         - name: Inform about the secret
           ansible.builtin.debug:
-            msg: "Run curl http://localhost:8080 to see the secret"
+            msg: "Run curl http://127.0.0.1:8080 to see the secret"
